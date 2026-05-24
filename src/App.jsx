@@ -203,8 +203,42 @@ const INITIAL_DATA = [
   { id: 63, name: "Cabernet Sauvignon Wine", price: 250, description: "Classic bold red wine bottle", category: "Wines", menuType: "drinks", available: true, isSpecial: false, image: IMG.wine },
 ];
 
+const STORAGE_PREFIX = "palms-nfc-menu";
+
+const getStoredValue = (key, fallback) => {
+  if (typeof window === "undefined") return fallback;
+
+  try {
+    const rawValue = window.localStorage.getItem(`${STORAGE_PREFIX}:${key}`);
+    return rawValue ? JSON.parse(rawValue) : fallback;
+  } catch (error) {
+    console.warn(`Could not read ${key} from local storage`, error);
+    return fallback;
+  }
+};
+
+const setStoredValue = (key, value) => {
+  if (typeof window === "undefined") return;
+
+  try {
+    window.localStorage.setItem(`${STORAGE_PREFIX}:${key}`, JSON.stringify(value));
+  } catch (error) {
+    console.warn(`Could not save ${key} to local storage`, error);
+  }
+};
+
+const reviveOrder = (order) => {
+  if (!order) return order;
+  return {
+    ...order,
+    timestamp: order.timestamp ? new Date(order.timestamp) : new Date(),
+  };
+};
+
+const reviveOrders = (orders) => Array.isArray(orders) ? orders.map(reviveOrder) : [];
+
 export default function App() {
-  const [items, setItems] = useState(INITIAL_DATA);
+  const [items, setItems] = useState(() => getStoredValue("items", INITIAL_DATA));
   const [view, setView] = useState("customer"); // 'customer' | 'admin'
   const [customerMode, setCustomerMode] = useState("menu"); // 'menu' | 'tracker'
   const [adminTab, setAdminTab] = useState("orders"); // 'orders' | 'analytics' | 'menu'
@@ -215,16 +249,19 @@ export default function App() {
   const [activeCategory, setActiveCategory] = useState("All");
 
   // State upgrades for high fidelity
-  const [cart, setCart] = useState([]);
+  const [cart, setCart] = useState(() => getStoredValue("cart", []));
   const [cartOpen, setCartOpen] = useState(false);
-  const [tableNumber, setTableNumber] = useState("Table 3");
-  const [customerOrderNotes, setCustomerOrderNotes] = useState("");
-  const [activeCustomerOrder, setActiveCustomerOrder] = useState(null);
+  const [tableNumber, setTableNumber] = useState(() => getStoredValue("tableNumber", "Table 3"));
+  const [customerOrderNotes, setCustomerOrderNotes] = useState(() => getStoredValue("customerOrderNotes", ""));
+  const [activeCustomerOrder, setActiveCustomerOrder] = useState(() => reviveOrder(getStoredValue("activeCustomerOrder", null)));
   
-  const [orders, setOrders] = useState([]); // Live active orders
-  const [orderHistory, setOrderHistory] = useState(() => generateHistoricalOrders(INITIAL_DATA));
-  const [activePromos, setActivePromos] = useState({ happyHour: false });
-  const [kitchenAlertConfirmed, setKitchenAlertConfirmed] = useState(false);
+  const [orders, setOrders] = useState(() => reviveOrders(getStoredValue("orders", []))); // Live active orders
+  const [orderHistory, setOrderHistory] = useState(() => {
+    const storedHistory = getStoredValue("orderHistory", null);
+    return storedHistory ? reviveOrders(storedHistory) : generateHistoricalOrders(INITIAL_DATA);
+  });
+  const [activePromos, setActivePromos] = useState(() => getStoredValue("activePromos", { happyHour: false }));
+  const [kitchenAlertConfirmed, setKitchenAlertConfirmed] = useState(() => getStoredValue("kitchenAlertConfirmed", false));
   const [autoSimulatorEnabled, setAutoSimulatorEnabled] = useState(false);
   const [toast, setToast] = useState(null);
   const [isPlacingOrder, setIsPlacingOrder] = useState(false);
@@ -236,6 +273,16 @@ export default function App() {
     setToast({ message, type });
     setTimeout(() => setToast(null), 4000);
   };
+
+  useEffect(() => setStoredValue("items", items), [items]);
+  useEffect(() => setStoredValue("cart", cart), [cart]);
+  useEffect(() => setStoredValue("tableNumber", tableNumber), [tableNumber]);
+  useEffect(() => setStoredValue("customerOrderNotes", customerOrderNotes), [customerOrderNotes]);
+  useEffect(() => setStoredValue("activeCustomerOrder", activeCustomerOrder), [activeCustomerOrder]);
+  useEffect(() => setStoredValue("orders", orders), [orders]);
+  useEffect(() => setStoredValue("orderHistory", orderHistory), [orderHistory]);
+  useEffect(() => setStoredValue("activePromos", activePromos), [activePromos]);
+  useEffect(() => setStoredValue("kitchenAlertConfirmed", kitchenAlertConfirmed), [kitchenAlertConfirmed]);
 
   // Helper: Get active price (factors in happy hour promos)
   const getItemPrice = useCallback((item) => {
