@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useCallback } from "react";
+import React, { useState, useEffect, useMemo, useCallback, useRef } from "react";
 
 // Image Library (Unsplash IDs)
 const IMG = {
@@ -237,7 +237,33 @@ const reviveOrder = (order) => {
 
 const reviveOrders = (orders) => Array.isArray(orders) ? orders.map(reviveOrder) : [];
 
+const getClientId = () => {
+  const storedId = getStoredValue("clientId", null);
+  if (storedId) return storedId;
+
+  const generatedId = typeof crypto !== "undefined" && crypto.randomUUID
+    ? crypto.randomUUID()
+    : `client-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  setStoredValue("clientId", generatedId);
+  return generatedId;
+};
+
+const getRealtimeUrl = () => {
+  const configuredUrl = import.meta.env.VITE_REALTIME_WS_URL || window.__PALMS_REALTIME_WS_URL__;
+  if (configuredUrl) return configuredUrl;
+  if (window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1") {
+    return "ws://localhost:8787";
+  }
+  return "";
+};
+
 export default function App() {
+  const realtimeClientId = useMemo(() => getClientId(), []);
+  const realtimeUrl = useMemo(() => getRealtimeUrl(), []);
+  const realtimeSocketRef = useRef(null);
+  const latestRealtimeSnapshotRef = useRef(null);
+  const suppressRealtimeBroadcastRef = useRef(0);
+  const [realtimeStatus, setRealtimeStatus] = useState(realtimeUrl ? "connecting" : "local");
   const [items, setItems] = useState(() => getStoredValue("items", INITIAL_DATA));
   const [view, setView] = useState("customer"); // 'customer' | 'admin'
   const [customerMode, setCustomerMode] = useState("menu"); // 'menu' | 'tracker'
@@ -283,6 +309,99 @@ export default function App() {
   useEffect(() => setStoredValue("orderHistory", orderHistory), [orderHistory]);
   useEffect(() => setStoredValue("activePromos", activePromos), [activePromos]);
   useEffect(() => setStoredValue("kitchenAlertConfirmed", kitchenAlertConfirmed), [kitchenAlertConfirmed]);
+
+  const realtimeSnapshot = useMemo(() => ({
+    items,
+    orders,
+    orderHistory,
+    activePromos,
+    kitchenAlertConfirmed,
+  }), [items, orders, orderHistory, activePromos, kitchenAlertConfirmed]);
+
+  useEffect(() => {
+    latestRealtimeSnapshotRef.current = realtimeSnapshot;
+  }, [realtimeSnapshot]);
+
+  useEffect(() => {
+    if (!realtimeUrl) return undefined;
+
+    let reconnectTimer;
+    let isClosedByApp = false;
+
+    const connect = () => {
+      const socket = new WebSocket(realtimeUrl);
+      realtimeSocketRef.current = socket;
+      setRealtimeStatus("connecting");
+
+      socket.addEventListener("open", () => {
+        setRealtimeStatus("live");
+        socket.send(JSON.stringify({
+          type: "STATE_SYNC",
+          source: realtimeClientId,
+          updatedAt: Date.now(),
+          payload: latestRealtimeSnapshotRef.current,
+        }));
+      });
+
+      socket.addEventListener("message", (event) => {
+        try {
+          const message = JSON.parse(event.data);
+          if (message.type !== "STATE_SYNC" || message.source === realtimeClientId || !message.payload) return;
+
+          suppressRealtimeBroadcastRef.current = Date.now() + 600;
+          setItems(message.payload.items || INITIAL_DATA);
+          setOrders(reviveOrders(message.payload.orders || []));
+          setOrderHistory(reviveOrders(message.payload.orderHistory || []));
+          setActivePromos(message.payload.activePromos || { happyHour: false });
+          setKitchenAlertConfirmed(Boolean(message.payload.kitchenAlertConfirmed));
+          setActiveCustomerOrder(currentOrder => {
+            if (!currentOrder) return currentOrder;
+            const matchingOrder = (message.payload.orders || []).find(order => order.id === currentOrder.id);
+            return matchingOrder ? reviveOrder(matchingOrder) : currentOrder;
+          });
+        } catch (error) {
+          console.warn("Realtime message could not be applied", error);
+        }
+      });
+
+      socket.addEventListener("close", () => {
+        if (realtimeSocketRef.current === socket) realtimeSocketRef.current = null;
+        if (isClosedByApp) return;
+        setRealtimeStatus("reconnecting");
+        reconnectTimer = window.setTimeout(connect, 2500);
+      });
+
+      socket.addEventListener("error", () => {
+        setRealtimeStatus("reconnecting");
+      });
+    };
+
+    connect();
+
+    return () => {
+      isClosedByApp = true;
+      window.clearTimeout(reconnectTimer);
+      if (realtimeSocketRef.current) realtimeSocketRef.current.close();
+    };
+  }, [realtimeUrl, realtimeClientId]);
+
+  useEffect(() => {
+    if (!realtimeUrl || Date.now() < suppressRealtimeBroadcastRef.current) return undefined;
+
+    const timeout = window.setTimeout(() => {
+      const socket = realtimeSocketRef.current;
+      if (!socket || socket.readyState !== WebSocket.OPEN) return;
+
+      socket.send(JSON.stringify({
+        type: "STATE_SYNC",
+        source: realtimeClientId,
+        updatedAt: Date.now(),
+        payload: realtimeSnapshot,
+      }));
+    }, 250);
+
+    return () => window.clearTimeout(timeout);
+  }, [realtimeUrl, realtimeClientId, realtimeSnapshot]);
 
   // Helper: Get active price (factors in happy hour promos)
   const getItemPrice = useCallback((item) => {
@@ -592,6 +711,7 @@ export default function App() {
           handleInjectTestOrder={handleInjectTestOrder}
           autoSimulatorEnabled={autoSimulatorEnabled}
           setAutoSimulatorEnabled={setAutoSimulatorEnabled}
+          realtimeStatus={realtimeStatus}
         />
       )}
 
@@ -1223,6 +1343,27 @@ function CustomerOrderingGuide({ menuType, guideItems, onJumpToSpecials }) {
   );
 }
 
+function RealtimePill({ status }) {
+  const label = {
+    live: "Realtime live",
+    connecting: "Realtime connecting",
+    reconnecting: "Realtime reconnecting",
+    local: "Local mode",
+  }[status] || "Local mode";
+
+  const className = status === "live"
+    ? "bg-green-100 text-green-700 border-green-200"
+    : status === "local"
+      ? "bg-slate-100 text-slate-500 border-slate-200"
+      : "bg-amber-100 text-amber-700 border-amber-200";
+
+  return (
+    <span className={`inline-flex items-center rounded-full border px-2.5 py-1 text-[8px] font-black uppercase tracking-widest ${className}`}>
+      {label}
+    </span>
+  );
+}
+
 function AdminGuidePanel({ image, eyebrow, title, body, action }) {
   return (
     <section className="bg-white border border-slate-100 rounded-2xl overflow-hidden shadow-md">
@@ -1353,6 +1494,7 @@ function AdminView({
   handleInjectTestOrder,
   autoSimulatorEnabled,
   setAutoSimulatorEnabled,
+  realtimeStatus,
 }) {
   
   const [selectedChartDay, setSelectedChartDay] = useState(null);
@@ -1511,7 +1653,10 @@ function AdminView({
             <div className="flex items-center gap-2">
               <h2 className="text-xl sm:text-2xl font-black text-gray-900 uppercase tracking-tight">The Palms Analytics</h2>
             </div>
-            <p className="text-[9px] font-black text-gray-400 uppercase tracking-wider">Business Management Dashboard</p>
+            <div className="mt-1 flex flex-wrap items-center gap-2">
+              <p className="text-[9px] font-black text-gray-400 uppercase tracking-wider">Business Management Dashboard</p>
+              <RealtimePill status={realtimeStatus} />
+            </div>
           </div>
           
           <div className="grid grid-cols-3 sm:flex sm:flex-wrap items-center gap-2">
